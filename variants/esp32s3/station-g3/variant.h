@@ -8,6 +8,16 @@
 #define SX126X_MAX_POWER 19
 #endif
 
+// ---- Custom build: emergency TX drive (not part of upstream Meshtastic) ----
+// Normal operation is unchanged: SX1262 drive stays capped at 19 dBm.
+// Setting LoRa TX Power to exactly G3_EMERGENCY_TX_SENTINEL (29) lifts the cap to the SX1262
+// maximum of 22 dBm. Encryption, region and preset are untouched; licensed (ham) mode is not used.
+// Full output also needs the PA-PL1/PL2 jumpers set to a higher Power Level
+// (Power Level 4 needs >= 10 V and a >= 25 W supply). Code cannot move the jumpers.
+// Above 1 W conducted is outside Part 15; use only in a 47 CFR 97.403 emergency.
+#define G3_EMERGENCY_TX_SENTINEL 29
+#define G3_EMERGENCY_MAX_DRIVE 22
+
 // Primary Slot LNA Mode: LOW/open is LNA on, HIGH/short is LNA off.
 // Requires Jumper LNA P to be removed.
 #define LORA_STATION_G3_LNA_EN 10

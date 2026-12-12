@@ -1,0 +1,88 @@
+name: Emergency firmware build
+
+# Builds the three family radios from this branch with the same flags as build_emergency_firmware.sh.
+# Runs on every push to this branch, or by hand from the Actions tab.
+on:
+  push:
+    branches: [emergency-2.8.3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.env }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - env: heltec-v4
+            platform: esp32s3
+            flags: >-
+              -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
+              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+              -DWIFI_BT_FALLBACK_SECS=120 -DWIFI_BT_FALLBACK_RETRY_HOURS=0
+              -DL76K_FLIGHT_MODE=1 -DMQTT_SPLIT_BY_DOWNLINK=1
+          - env: station-g3
+            platform: esp32s3
+            flags: >-
+              -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
+              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+              -DWIFI_BT_FALLBACK_SECS=300 -DWIFI_BT_FALLBACK_RETRY_HOURS=6
+          - env: rak_wismesh_pocket
+            platform: nrf52840
+            flags: >-
+              -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
+              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install PlatformIO
+        run: pip install -U platformio
+
+      - name: Build ${{ matrix.env }}
+        env:
+          PLATFORMIO_BUILD_FLAGS: ${{ matrix.flags }}
+          PIO_ENV: ${{ matrix.env }}
+          PIO_PLATFORM: ${{ matrix.platform }}
+        run: bin/build-firmware.sh "$PIO_ENV" "$PIO_PLATFORM"
+
+      # Same as Meshtastic's release build: ESP32-S3 images carry the unified OTA loader in the manifest,
+      # which the phone apps use for over-the-air updates.
+      - name: ESP32-S3 - add unified OTA loader
+        if: matrix.platform == 'esp32s3'
+        working-directory: release
+        env:
+          PIO_PLATFORM: ${{ matrix.platform }}
+        run: |
+          OTA_FILE="mt-$PIO_PLATFORM-ota.bin"
+          curl -fL -o "$OTA_FILE" "https://github.com/meshtastic/esp32-unified-ota/releases/latest/download/$OTA_FILE"
+          OTA_MD5=$(md5sum "$OTA_FILE" | cut -d' ' -f1)
+          OTA_SIZE=$(stat -c%s "$OTA_FILE")
+          for manifest in firmware-*.mt.json; do
+            jq --arg name "$OTA_FILE" --arg md5 "$OTA_MD5" --argjson bytes "$OTA_SIZE" --arg part "app1" \
+              'if .files | map(select(.name == $name)) | length == 0 then .files += [{"name": $name, "md5": $md5, "bytes": $bytes, "part_name": $part}] else . end' \
+              "$manifest" > "$manifest.tmp" && mv "$manifest.tmp" "$manifest"
+          done
+
+      - name: Store firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: emergency-${{ matrix.env }}
+          path: |
+            release/*.mt.json
+            release/*.bin
+            release/*.uf2
+            release/*.hex
+            release/*.zip
+            release/device-*.sh
+            release/device-*.bat
+          if-no-files-found: error

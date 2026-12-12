@@ -1097,9 +1097,29 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
 #endif
 
     // assert(p->which_payloadVariant == MeshPacket_encrypted_tag);
-    if (!decrypted) {
+    // MQTT_SPLIT_BY_DOWNLINK: two channels may share one name and key (same hash), e.g. the public channel twice.
+    // A packet that passed through MQTT (received over MQTT here, or heard over LoRa with the via-MQTT flag set) is
+    // tried first on matching channels that have downlink ON; every other packet is tried first on matching
+    // channels that have downlink OFF. So the downlink-off copy shows radio-only traffic and the downlink-on copy
+    // shows internet traffic. If the preferred side finds nothing, the other side is tried, as stock would.
+    // Without the flag there is one pass over all channels in index order (stock behavior).
+#if defined(MQTT_SPLIT_BY_DOWNLINK) && (MQTT_SPLIT_BY_DOWNLINK > 0)
+    const int decodePasses = 2;
+#else
+    const int decodePasses = 1;
+#endif
+    for (int decodePass = 0; decodePass < decodePasses && !decrypted; decodePass++) {
         // Try to find a channel that works with this hash
         for (chIndex = 0; chIndex < channels.getNumChannels(); chIndex++) {
+#if defined(MQTT_SPLIT_BY_DOWNLINK) && (MQTT_SPLIT_BY_DOWNLINK > 0)
+            {
+                const bool downlinkOn = channels.getByIndex(chIndex).settings.downlink_enabled;
+                const bool onPreferredSide = (downlinkOn == (bool)p->via_mqtt);
+                // pass 0 tries only the preferred side, pass 1 only the other side
+                if ((decodePass == 0) != onPreferredSide)
+                    continue;
+            }
+#endif
             // Try to use this hash/channel pair
             if (channels.decryptForHash(chIndex, p->channel)) {
                 matchedChannel = true;

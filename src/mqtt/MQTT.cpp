@@ -97,7 +97,23 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
         return;
     }
 
+#if defined(MQTT_SPLIT_BY_DOWNLINK) && (MQTT_SPLIT_BY_DOWNLINK > 0)
+    // Split build: when two channels share this name (e.g. the public channel twice, one radio-only),
+    // use the one with downlink on. Stock getByName() returns the first match, and if that copy has
+    // downlink off the message would be dropped here.
+    const meshtastic_Channel *chp = &channels.getByName(e.channel_id);
+    for (ChannelIndex i = 0; i < channels.getNumChannels(); i++) {
+        const meshtastic_Channel &c = channels.getByIndex(i);
+        if (c.role != meshtastic_Channel_Role_DISABLED && c.settings.downlink_enabled &&
+            strcasecmp(channels.getGlobalId(i), e.channel_id) == 0) {
+            chp = &c;
+            break;
+        }
+    }
+    const meshtastic_Channel &ch = *chp;
+#else
     const meshtastic_Channel &ch = channels.getByName(e.channel_id);
+#endif
     // Find channel by channel_id and check downlink_enabled
     if (!(strcmp(e.channel_id, "PKI") == 0 ||
           (strcmp(e.channel_id, channels.getGlobalId(ch.index)) == 0 && ch.settings.downlink_enabled))) {

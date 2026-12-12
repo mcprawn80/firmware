@@ -29,6 +29,10 @@ NextHopRouter::NextHopRouter() {}
 
 bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
 {
+#if HOP_REFRESH
+    if (p->hop_limit <= HOP_REFRESH_AT_OR_BELOW && perhapsRefreshHops(p, true))
+        return true;
+#endif
     // Opaque traffic never reaches PacketHistory, NodeDB, modules, phone, or ACK handling (a PKI DM still
     // goes to MQTT). Relay only from the immutable outer routing header and let hop exhaustion bound it.
     const auto mode = config.device.rebroadcast_mode;
@@ -243,6 +247,90 @@ void NextHopRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtast
     Router::sniffReceived(p, c);
 }
 
+#if HOP_REFRESH
+static bool hopRefreshIsFavorite(NodeNum n)
+{
+    if (n == 0 || isBroadcast(n))
+        return false;
+    const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(n);
+    return node && nodeInfoLiteIsFavorite(node);
+}
+
+bool NextHopRouter::perhapsRefreshHops(const meshtastic_MeshPacket *p, bool opaque)
+{
+    if (!iface || p->hop_limit > HOP_REFRESH_AT_OR_BELOW || p->id == 0 || isFromUs(p) || isToUs(p) ||
+        !isRebroadcaster() || p->to == NODENUM_BROADCAST_NO_LORA)
+        return false;
+
+    // A packet that still has hops and is routed to a specific next hop belongs to that node, as in the
+    // normal relay rule. Exhausted packets (hop_limit 0) are flooded from here, since their route ran out.
+    if (p->hop_limit > 0 && p->next_hop != NO_NEXT_HOP_PREFERENCE && p->next_hop != nodeDB->getLastByteOfNodeNum(getNodeNum()))
+        return false;
+
+    // Spend the refresh budget on messages, positions, waypoints, alerts and ACKs, not telemetry or
+    // node info. Opaque frames (PKI DMs we can't read) are messages or ACKs, so they qualify.
+    if (!opaque && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+        !IS_ONE_OF(p->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
+                   meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_ROUTING_APP, meshtastic_PortNum_WAYPOINT_APP,
+                   meshtastic_PortNum_ALERT_APP))
+        return false;
+
+    // Only traffic sent by, or addressed to, a favorited node (favorite only your own family nodes).
+    const NodeNum from = getFrom(p);
+    if (!hopRefreshIsFavorite(from) && !(!isBroadcast(p->to) && hopRefreshIsFavorite(p->to)))
+        return false;
+
+    // At most once per packet on this node.
+    for (const auto &s : hopRefreshSeen) {
+        if (s.id == p->id && s.sender == from)
+            return false;
+    }
+
+    // Airtime limits: minimum spacing and an hourly cap.
+    const uint32_t now = millis();
+    if (now - hopRefreshWindowStartMs >= 3600000UL) {
+        hopRefreshWindowStartMs = now;
+        hopRefreshCountInWindow = 0;
+    }
+    if (hopRefreshCountInWindow >= HOP_REFRESH_MAX_PER_HOUR) {
+        LOG_WARN("Hop refresh: hourly cap reached, not refreshing 0x%08x id 0x%08x", from, p->id);
+        return false;
+    }
+    if (hopRefreshHasSent && now - hopRefreshLastMs < HOP_REFRESH_MIN_INTERVAL_MS) {
+        LOG_DEBUG("Hop refresh: too soon after the last one, skipping 0x%08x id 0x%08x", from, p->id);
+        return false;
+    }
+
+    meshtastic_MeshPacket *tosend = packetPool.allocCopy(*p);
+    if (!tosend)
+        return false;
+    if (!opaque)
+        useReceivedPayload(tosend); // forward the ciphertext as received, without re-encoding it
+
+    // Fresh budget. hop_start 7 / hop_limit 6 counts this transmission as the first hop, so receivers do
+    // not mistake it for the originator's own retransmission (hop_start == hop_limit).
+    tosend->hop_start = HOP_MAX;
+    tosend->hop_limit = HOP_MAX - 1;
+    tosend->next_hop = NO_NEXT_HOP_PREFERENCE; // the learned route ran out; flood from here
+
+    hopRefreshSeen[hopRefreshSeenNext].sender = from;
+    hopRefreshSeen[hopRefreshSeenNext].id = p->id;
+    hopRefreshSeenNext = (hopRefreshSeenNext + 1) % HOP_REFRESH_SEEN_MAX;
+    hopRefreshLastMs = now;
+    hopRefreshHasSent = true;
+    hopRefreshCountInWindow++;
+
+    LOG_INFO("Hop refresh: 0x%08x id 0x%08x to 0x%08x arrived with %u hops left, re-sent with %u (%s)", from, p->id,
+             p->to, p->hop_limit, tosend->hop_limit, opaque ? "opaque" : "decoded");
+
+    // Opaque frames stay out of PacketHistory (as in relayOpaquePacket), so they go straight to Router::send.
+    ErrorCode res = opaque ? Router::send(tosend) : FloodingRouter::send(tosend);
+    if (res == ERRNO_SHOULD_RELEASE)
+        packetPool.release(tosend);
+    return true;
+}
+#endif
+
 /* Check if we should be rebroadcasting this packet if so, do so. */
 bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
 {
@@ -264,6 +352,11 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
 
     if (p->to == NODENUM_BROADCAST_NO_LORA)
         return false;
+
+#if HOP_REFRESH
+    if (p->hop_limit <= HOP_REFRESH_AT_OR_BELOW && !exhaustHops && perhapsRefreshHops(p, false))
+        return true;
+#endif
 
     // Allow rebroadcast if hop_limit > 0 OR if we're exhausting hops (which sets hop_limit = 0 but still needs one relay)
     if (!isToUs(p) && !isFromUs(p) && (p->hop_limit > 0 || exhaustHops)) {

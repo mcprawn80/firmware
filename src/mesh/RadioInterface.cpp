@@ -1659,6 +1659,14 @@ void RadioInterface::limitPower(int8_t loraMaxPower)
         }
     }
 #endif
+#if defined(STATION_G3) && defined(G3_EMERGENCY_TX_SENTINEL) && defined(G3_EMERGENCY_MAX_DRIVE)
+    // Custom build: TX Power set to the sentinel value lifts the SX1262 drive cap to 22 dBm.
+    // Unlicensed path only; encryption is not touched. Any other TX Power keeps the stock cap.
+    if (config.lora.tx_power == G3_EMERGENCY_TX_SENTINEL) {
+        LOG_WARN("G3 EMERGENCY TX: drive cap raised from %d to %d dBm", loraMaxPower, G3_EMERGENCY_MAX_DRIVE);
+        loraMaxPower = G3_EMERGENCY_MAX_DRIVE;
+    }
+#endif
     if (power > loraMaxPower) // Clamp power to maximum defined level
         power = loraMaxPower;
 

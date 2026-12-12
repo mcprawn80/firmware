@@ -1073,8 +1073,14 @@ bool GPS::setup()
             // only ask for RMC and GGA
             _serial_gps->write("$PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0*02\r\n");
             delay(250);
+#if defined(L76K_FLIGHT_MODE) && (L76K_FLIGHT_MODE > 0)
+            // Emergency build: CASIC motion mode 6 = flight, acceleration < 2 g (same as SoftRF),
+            // intended for use aboard aircraft. Stock uses 3 (vehicle); its speed/altitude limits are unpublished.
+            _serial_gps->write("$PCAS11,6*1B\r\n");
+#else
             // Switch to Vehicle Mode, since SoftRF enables Aviation < 2g
             _serial_gps->write("$PCAS11,3*1E\r\n");
+#endif
             delay(250);
         } else if (gnssModel == GNSS_MODEL_MTK_L76B) {
             // Waveshare Pico-GPS hat uses the L76B with 9600 baud

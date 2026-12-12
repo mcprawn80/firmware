@@ -59,6 +59,64 @@ char ourHost[16];
 
 // To replace blocking wifi connect delay with a non-blocking sleep
 static unsigned long wifiReconnectStartMillis = 0;
+
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
+// ---- Custom build: Wi-Fi -> Bluetooth fallback (not part of upstream Meshtastic) ----
+// ESP32 runs either Wi-Fi or Bluetooth for the app link, chosen at boot. With this option, a node
+// that has been without a Wi-Fi connection for WIFI_BT_FALLBACK_SECS reboots with Wi-Fi skipped, so
+// Bluetooth starts and a phone can connect directly. LoRa keeps running either way. After
+// WIFI_BT_FALLBACK_RETRY_HOURS (0 = never) it reboots to try Wi-Fi again; a power cycle also does.
+#include "esp_attr.h"
+#include "esp_system.h"
+#ifndef WIFI_BT_FALLBACK_RETRY_HOURS
+#define WIFI_BT_FALLBACK_RETRY_HOURS 6
+#endif
+// Kept across esp_restart(), not across a power cycle (RTC memory powers up random; the magic guards it).
+static RTC_NOINIT_ATTR uint32_t wifiBtFallbackMagic;
+static constexpr uint32_t WIFI_BT_FALLBACK_MAGIC = 0xB7F0CA11u;
+static uint32_t wifiDownSinceMs = 0;
+
+static bool wifiBtFallbackActive()
+{
+    return wifiBtFallbackMagic == WIFI_BT_FALLBACK_MAGIC;
+}
+
+// Called about once a second from reconnectWiFi() while Wi-Fi is enabled.
+static void perhapsFallBackToBluetooth()
+{
+    if (WiFi.isConnected()) {
+        wifiDownSinceMs = 0;
+        return;
+    }
+    const uint32_t now = millis();
+    if (wifiDownSinceMs == 0) {
+        wifiDownSinceMs = now ? now : 1;
+        return;
+    }
+    if (now - wifiDownSinceMs < (uint32_t)WIFI_BT_FALLBACK_SECS * 1000UL)
+        return;
+    LOG_WARN("WiFi down for %u s: rebooting into Bluetooth mode", (unsigned)WIFI_BT_FALLBACK_SECS);
+    wifiBtFallbackMagic = WIFI_BT_FALLBACK_MAGIC;
+    delay(100);
+    esp_restart();
+}
+
+#if WIFI_BT_FALLBACK_RETRY_HOURS > 0
+static int32_t wifiBtFallbackRetry()
+{
+    static bool armed = false;
+    if (!armed) {
+        armed = true;
+        return (int32_t)(WIFI_BT_FALLBACK_RETRY_HOURS * 3600000UL);
+    }
+    LOG_INFO("Bluetooth fallback: rebooting to try WiFi again");
+    wifiBtFallbackMagic = 0;
+    delay(100);
+    esp_restart();
+    return 0;
+}
+#endif
+#endif
 static bool wifiReconnectPending = false;
 
 bool APStartupComplete = 0;
@@ -321,6 +379,11 @@ static int32_t reconnectWiFi()
     }
 #endif
 
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
+    if (config.network.wifi_enabled)
+        perhapsFallBackToBluetooth();
+#endif
+
     if (config.network.wifi_enabled && !WiFi.isConnected()) {
 #ifdef ARCH_RP2040 // (ESP32 handles this in WiFiEvent)
         needReconnect = APStartupComplete;
@@ -338,6 +401,10 @@ static int32_t reconnectWiFi()
 
 bool isWifiAvailable()
 {
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
+    if (wifiBtFallbackActive())
+        return false; // Bluetooth fallback boot: Wi-Fi is skipped, so Bluetooth may start
+#endif
 
     if (config.network.wifi_enabled && (config.network.wifi_ssid[0])) {
         return true;
@@ -375,6 +442,15 @@ void deinitWifi()
 // Startup WiFi
 bool initWifi()
 {
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
+    if (config.network.wifi_enabled && wifiBtFallbackActive()) {
+        LOG_WARN("Bluetooth fallback active: WiFi skipped this boot");
+#if WIFI_BT_FALLBACK_RETRY_HOURS > 0
+        new concurrency::Periodic("WifiRetry", wifiBtFallbackRetry);
+#endif
+        return false;
+    }
+#endif
     if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
 
         const char *wifiName = config.network.wifi_ssid;

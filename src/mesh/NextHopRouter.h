@@ -79,6 +79,26 @@ struct RouteHealth {
   hop in order to fall back to the FloodingRouter again. Intermediate hops also do bounded retransmissions if the intended
   next-hop didn’t relay, in order to fix changes in the middle of the route.
 */
+// ---- HOP_REFRESH (custom build option, off by default) ----
+// Extends traffic to and from favorited nodes past the 7-hop protocol limit: when such a packet
+// arrives here with HOP_REFRESH_AT_OR_BELOW hops left or fewer, this node sends it on (once) with
+// fresh hops. Build with -DHOP_REFRESH=1 and favorite only your own (family) nodes on this device.
+#ifndef HOP_REFRESH
+#define HOP_REFRESH 0
+#endif
+#ifndef HOP_REFRESH_MAX_PER_HOUR
+#define HOP_REFRESH_MAX_PER_HOUR 30
+#endif
+#ifndef HOP_REFRESH_MIN_INTERVAL_MS
+#define HOP_REFRESH_MIN_INTERVAL_MS 5000UL
+#endif
+// Refresh when a packet arrives with this many hops left or fewer. 0 = only exhausted packets.
+// 6 = top up every relayed family packet, so each refreshing node restarts the count (no hop limit
+// along a chain of refreshing nodes, as long as each is within 6 hops of the next).
+#ifndef HOP_REFRESH_AT_OR_BELOW
+#define HOP_REFRESH_AT_OR_BELOW 0
+#endif
+
 class NextHopRouter : public FloodingRouter
 {
   public:
@@ -146,6 +166,24 @@ class NextHopRouter : public FloodingRouter
     };
     OpaqueSeen opaqueSeen[OPAQUE_SEEN_MAX] = {};
     uint8_t opaqueSeenNext = 0; // ring write cursor (round-robin eviction)
+
+#if HOP_REFRESH
+    /**
+     * HOP_REFRESH: (from,id) of packets this node has already refreshed, so each packet is refreshed at
+     * most once here (bounds loops between several refreshing nodes). Same ring scheme as opaqueSeen.
+     */
+    constexpr static uint8_t HOP_REFRESH_SEEN_MAX = 32;
+    OpaqueSeen hopRefreshSeen[HOP_REFRESH_SEEN_MAX] = {};
+    uint8_t hopRefreshSeenNext = 0;
+    uint32_t hopRefreshWindowStartMs = 0;
+    uint16_t hopRefreshCountInWindow = 0;
+    uint32_t hopRefreshLastMs = 0;
+    bool hopRefreshHasSent = false;
+    // True if p arrived with HOP_REFRESH_AT_OR_BELOW hops left or fewer, involves a favorited node,
+    // passes the limits, and was re-sent with fresh hops (replacing the normal relay).
+    // `opaque` = we could not decrypt it (PKI DM between two other nodes).
+    bool perhapsRefreshHops(const meshtastic_MeshPacket *p, bool opaque);
+#endif
 
     /**
      * Should this incoming filter be dropped?
