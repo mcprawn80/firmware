@@ -53,7 +53,7 @@ jobs:
           PLATFORMIO_BUILD_FLAGS: ${{ matrix.flags }}
           PIO_ENV: ${{ matrix.env }}
           PIO_PLATFORM: ${{ matrix.platform }}
-        run: bin/build-firmware.sh "$PIO_ENV" "$PIO_PLATFORM"
+        run: bash bin/build-firmware.sh "$PIO_ENV" "$PIO_PLATFORM"
 
       # Same as Meshtastic's release build: ESP32-S3 images carry the unified OTA loader in the manifest,
       # which the phone apps use for over-the-air updates.
