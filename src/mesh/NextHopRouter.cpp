@@ -267,12 +267,13 @@ bool NextHopRouter::perhapsRefreshHops(const meshtastic_MeshPacket *p, bool opaq
     if (p->hop_limit > 0 && p->next_hop != NO_NEXT_HOP_PREFERENCE && p->next_hop != nodeDB->getLastByteOfNodeNum(getNodeNum()))
         return false;
 
-    // Spend the refresh budget on messages, positions, waypoints, alerts and ACKs, not telemetry or
+    // Spend the refresh budget on messages, positions, waypoints, alerts, ACKs and TAK, not telemetry or
     // node info. Opaque frames (PKI DMs we can't read) are messages or ACKs, so they qualify.
     if (!opaque && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
         !IS_ONE_OF(p->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP, meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP,
                    meshtastic_PortNum_POSITION_APP, meshtastic_PortNum_ROUTING_APP, meshtastic_PortNum_WAYPOINT_APP,
-                   meshtastic_PortNum_ALERT_APP))
+                   meshtastic_PortNum_ALERT_APP, meshtastic_PortNum_ATAK_PLUGIN, meshtastic_PortNum_ATAK_PLUGIN_V2,
+                   meshtastic_PortNum_ATAK_FORWARDER))
         return false;
 
     // Only traffic sent by, or addressed to, a favorited node (favorite only your own family nodes).
