@@ -82,50 +82,23 @@ static unsigned long wifiReconnectStartMillis = 0;
 #ifndef WIFI_BT_PROBE_WINDOW_SECS
 #define WIFI_BT_PROBE_WINDOW_SECS 120
 #endif
+// With WIFI_BT_FALLBACK_ON_INTERNET=1 the WIFI_BT_FALLBACK_SECS timer counts time without internet (as tested
+// below) instead of time without a Wi-Fi connection, so a router that is up but offline also leads to Bluetooth.
+#ifndef WIFI_BT_FALLBACK_ON_INTERNET
+#define WIFI_BT_FALLBACK_ON_INTERNET 0
+#endif
 // Kept across esp_restart(), not across a power cycle (RTC memory powers up random; the magic guards it).
 static RTC_NOINIT_ATTR uint32_t wifiBtFallbackMagic;
 static constexpr uint32_t WIFI_BT_FALLBACK_MAGIC = 0xB7F0CA11u;
-static uint32_t wifiDownSinceMs = 0;
+[[maybe_unused]] static uint32_t wifiDownSinceMs = 0;
 
 static bool wifiBtFallbackActive()
 {
     return wifiBtFallbackMagic == WIFI_BT_FALLBACK_MAGIC;
 }
 
-// Called about once a second from reconnectWiFi() while Wi-Fi is enabled.
-static void perhapsFallBackToBluetooth()
-{
-    if (WiFi.isConnected()) {
-        wifiDownSinceMs = 0;
-        return;
-    }
-    const uint32_t now = millis();
-    if (wifiDownSinceMs == 0) {
-        wifiDownSinceMs = now ? now : 1;
-        return;
-    }
-    if (now - wifiDownSinceMs < (uint32_t)WIFI_BT_FALLBACK_SECS * 1000UL)
-        return;
-    LOG_WARN("WiFi down for %u s: rebooting into Bluetooth mode", (unsigned)WIFI_BT_FALLBACK_SECS);
-    wifiBtFallbackMagic = WIFI_BT_FALLBACK_MAGIC;
-    delay(100);
-    esp_restart();
-}
-
-#if WIFI_BT_PROBE_MINUTES > 0
-// Probe: while in Bluetooth fallback, every WIFI_BT_PROBE_MINUTES the node reboots once into Wi-Fi to test it. It stays
-// on Wi-Fi only if the internet is confirmed within WIFI_BT_PROBE_WINDOW_SECS: the MQTT server connected (when MQTT is
-// in use), or else a TCP connection to a public host. Otherwise it reboots straight back into Bluetooth. A router whose
-// Wi-Fi comes up before its internet link (after a power cut) is therefore not switched to until the internet works.
-static RTC_NOINIT_ATTR uint32_t wifiBtProbeMagic;
-static constexpr uint32_t WIFI_BT_PROBE_MAGIC = 0x9B0BE5C7u;
-static uint32_t wifiProbeStartMs = 0;
-
-static bool wifiBtProbeActive()
-{
-    return wifiBtProbeMagic == WIFI_BT_PROBE_MAGIC;
-}
-
+#if (WIFI_BT_PROBE_MINUTES > 0) || WIFI_BT_FALLBACK_ON_INTERNET
+// Internet test: the MQTT server connected (when MQTT is in use), or else a TCP connection to a public host.
 static bool wifiBtInternetConfirmed()
 {
     if (!WiFi.isConnected())
@@ -146,6 +119,44 @@ static bool wifiBtInternetConfirmed()
     const bool ok = probe.connect("meshtastic.org", 443, 3000);
     probe.stop();
     return ok;
+}
+
+#endif
+
+#if !WIFI_BT_FALLBACK_ON_INTERNET
+// Called about once a second from reconnectWiFi() while Wi-Fi is enabled.
+static void perhapsFallBackToBluetooth()
+{
+    if (WiFi.isConnected()) {
+        wifiDownSinceMs = 0;
+        return;
+    }
+    const uint32_t now = millis();
+    if (wifiDownSinceMs == 0) {
+        wifiDownSinceMs = now ? now : 1;
+        return;
+    }
+    if (now - wifiDownSinceMs < (uint32_t)WIFI_BT_FALLBACK_SECS * 1000UL)
+        return;
+    LOG_WARN("WiFi down for %u s: rebooting into Bluetooth mode", (unsigned)WIFI_BT_FALLBACK_SECS);
+    wifiBtFallbackMagic = WIFI_BT_FALLBACK_MAGIC;
+    delay(100);
+    esp_restart();
+}
+#endif
+
+#if WIFI_BT_PROBE_MINUTES > 0
+// Probe: while in Bluetooth fallback, every WIFI_BT_PROBE_MINUTES the node reboots once into Wi-Fi to test it. It stays
+// on Wi-Fi only if the internet is confirmed within WIFI_BT_PROBE_WINDOW_SECS: the MQTT server connected (when MQTT is
+// in use), or else a TCP connection to a public host. Otherwise it reboots straight back into Bluetooth. A router whose
+// Wi-Fi comes up before its internet link (after a power cut) is therefore not switched to until the internet works.
+static RTC_NOINIT_ATTR uint32_t wifiBtProbeMagic;
+static constexpr uint32_t WIFI_BT_PROBE_MAGIC = 0x9B0BE5C7u;
+static uint32_t wifiProbeStartMs = 0;
+
+static bool wifiBtProbeActive()
+{
+    return wifiBtProbeMagic == WIFI_BT_PROBE_MAGIC;
 }
 
 // Bluetooth fallback boot: first call arms the timer, the next one starts a Wi-Fi probe boot.
@@ -184,7 +195,39 @@ static int32_t wifiBtProbeCheck()
     esp_restart();
     return INT32_MAX;
 }
-#elif WIFI_BT_FALLBACK_RETRY_HOURS > 0
+#endif
+
+#if WIFI_BT_FALLBACK_ON_INTERNET
+// Wi-Fi boot: every 2 s, count time without internet; after WIFI_BT_FALLBACK_SECS reboot into Bluetooth mode.
+static uint32_t netDownSinceMs = 0;
+static int32_t wifiBtInternetWatch()
+{
+#if WIFI_BT_PROBE_MINUTES > 0
+    if (wifiBtProbeActive())
+        return 2000; // during a probe boot the probe decides
+#endif
+    if (!config.network.wifi_enabled)
+        return INT32_MAX;
+    if (wifiBtInternetConfirmed()) {
+        netDownSinceMs = 0;
+        return 2000;
+    }
+    const uint32_t now = millis();
+    if (netDownSinceMs == 0) {
+        netDownSinceMs = now ? now : 1;
+        return 2000;
+    }
+    if (now - netDownSinceMs < (uint32_t)WIFI_BT_FALLBACK_SECS * 1000UL)
+        return 2000;
+    LOG_WARN("No internet for %u s: rebooting into Bluetooth mode", (unsigned)WIFI_BT_FALLBACK_SECS);
+    wifiBtFallbackMagic = WIFI_BT_FALLBACK_MAGIC;
+    delay(100);
+    esp_restart();
+    return INT32_MAX;
+}
+#endif
+
+#if (WIFI_BT_PROBE_MINUTES <= 0) && (WIFI_BT_FALLBACK_RETRY_HOURS > 0)
 static int32_t wifiBtFallbackRetry()
 {
     static bool armed = false;
@@ -462,7 +505,7 @@ static int32_t reconnectWiFi()
     }
 #endif
 
-#if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0) && !WIFI_BT_FALLBACK_ON_INTERNET
     if (config.network.wifi_enabled)
         perhapsFallBackToBluetooth();
 #endif
@@ -544,6 +587,10 @@ bool initWifi()
             wifiBtProbeMagic = 0; // Wi-Fi was turned off since: nothing to test
         }
     }
+#endif
+#if WIFI_BT_FALLBACK_ON_INTERNET
+    if (config.network.wifi_enabled && config.network.wifi_ssid[0])
+        new concurrency::Periodic("NetWatch", wifiBtInternetWatch);
 #endif
 #endif
     if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
