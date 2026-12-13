@@ -66,10 +66,21 @@ static unsigned long wifiReconnectStartMillis = 0;
 // that has been without a Wi-Fi connection for WIFI_BT_FALLBACK_SECS reboots with Wi-Fi skipped, so
 // Bluetooth starts and a phone can connect directly. LoRa keeps running either way. After
 // WIFI_BT_FALLBACK_RETRY_HOURS (0 = never) it reboots to try Wi-Fi again; a power cycle also does.
+// With WIFI_BT_PROBE_MINUTES > 0 the retry is a probe instead: see below.
 #include "esp_attr.h"
 #include "esp_system.h"
+#include "mesh/Channels.h"
+#if !MESHTASTIC_EXCLUDE_MQTT
+#include "mqtt/MQTT.h"
+#endif
 #ifndef WIFI_BT_FALLBACK_RETRY_HOURS
 #define WIFI_BT_FALLBACK_RETRY_HOURS 6
+#endif
+#ifndef WIFI_BT_PROBE_MINUTES
+#define WIFI_BT_PROBE_MINUTES 0
+#endif
+#ifndef WIFI_BT_PROBE_WINDOW_SECS
+#define WIFI_BT_PROBE_WINDOW_SECS 120
 #endif
 // Kept across esp_restart(), not across a power cycle (RTC memory powers up random; the magic guards it).
 static RTC_NOINIT_ATTR uint32_t wifiBtFallbackMagic;
@@ -101,7 +112,79 @@ static void perhapsFallBackToBluetooth()
     esp_restart();
 }
 
-#if WIFI_BT_FALLBACK_RETRY_HOURS > 0
+#if WIFI_BT_PROBE_MINUTES > 0
+// Probe: while in Bluetooth fallback, every WIFI_BT_PROBE_MINUTES the node reboots once into Wi-Fi to test it. It stays
+// on Wi-Fi only if the internet is confirmed within WIFI_BT_PROBE_WINDOW_SECS: the MQTT server connected (when MQTT is
+// in use), or else a TCP connection to a public host. Otherwise it reboots straight back into Bluetooth. A router whose
+// Wi-Fi comes up before its internet link (after a power cut) is therefore not switched to until the internet works.
+static RTC_NOINIT_ATTR uint32_t wifiBtProbeMagic;
+static constexpr uint32_t WIFI_BT_PROBE_MAGIC = 0x9B0BE5C7u;
+static uint32_t wifiProbeStartMs = 0;
+
+static bool wifiBtProbeActive()
+{
+    return wifiBtProbeMagic == WIFI_BT_PROBE_MAGIC;
+}
+
+static bool wifiBtInternetConfirmed()
+{
+    if (!WiFi.isConnected())
+        return false;
+#if !MESHTASTIC_EXCLUDE_MQTT
+    const bool mqttDirect = moduleConfig.mqtt.enabled && !moduleConfig.mqtt.proxy_to_client_enabled &&
+                            (moduleConfig.mqtt.map_reporting_enabled || channels.anyMqttEnabled());
+    if (mqttDirect)
+        return mqtt && mqtt->isConnectedDirectly();
+#endif
+    // MQTT not in use here: a TCP connection to a public host is the internet test, tried at most every 15 s.
+    static uint32_t lastTryMs = 0;
+    const uint32_t now = millis();
+    if (lastTryMs != 0 && now - lastTryMs < 15000UL)
+        return false;
+    lastTryMs = now ? now : 1;
+    WiFiClient probe;
+    const bool ok = probe.connect("meshtastic.org", 443, 3000);
+    probe.stop();
+    return ok;
+}
+
+// Bluetooth fallback boot: first call arms the timer, the next one starts a Wi-Fi probe boot.
+static int32_t wifiBtProbeStart()
+{
+    static bool armed = false;
+    if (!armed) {
+        armed = true;
+        return (int32_t)(WIFI_BT_PROBE_MINUTES * 60000UL);
+    }
+    LOG_INFO("Bluetooth fallback: rebooting to test WiFi and internet");
+    wifiBtProbeMagic = WIFI_BT_PROBE_MAGIC;
+    wifiBtFallbackMagic = 0;
+    delay(100);
+    esp_restart();
+    return INT32_MAX;
+}
+
+// Probe boot: checked every 2 s until the internet is confirmed or the window runs out.
+static int32_t wifiBtProbeCheck()
+{
+    const uint32_t now = millis();
+    if (wifiProbeStartMs == 0)
+        wifiProbeStartMs = now ? now : 1;
+    if (wifiBtInternetConfirmed()) {
+        wifiBtProbeMagic = 0;
+        LOG_INFO("WiFi probe: internet confirmed after %u s, staying on WiFi", (unsigned)((now - wifiProbeStartMs) / 1000));
+        return INT32_MAX; // done (returning 0 would run again at once)
+    }
+    if (now - wifiProbeStartMs < (uint32_t)WIFI_BT_PROBE_WINDOW_SECS * 1000UL)
+        return 2000;
+    LOG_WARN("WiFi probe: no internet within %u s, back to Bluetooth", (unsigned)WIFI_BT_PROBE_WINDOW_SECS);
+    wifiBtProbeMagic = 0;
+    wifiBtFallbackMagic = WIFI_BT_FALLBACK_MAGIC;
+    delay(100);
+    esp_restart();
+    return INT32_MAX;
+}
+#elif WIFI_BT_FALLBACK_RETRY_HOURS > 0
 static int32_t wifiBtFallbackRetry()
 {
     static bool armed = false;
@@ -445,11 +528,23 @@ bool initWifi()
 #if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
     if (config.network.wifi_enabled && wifiBtFallbackActive()) {
         LOG_WARN("Bluetooth fallback active: WiFi skipped this boot");
-#if WIFI_BT_FALLBACK_RETRY_HOURS > 0
+#if WIFI_BT_PROBE_MINUTES > 0
+        new concurrency::Periodic("WifiProbeStart", wifiBtProbeStart);
+#elif WIFI_BT_FALLBACK_RETRY_HOURS > 0
         new concurrency::Periodic("WifiRetry", wifiBtFallbackRetry);
 #endif
         return false;
     }
+#if WIFI_BT_PROBE_MINUTES > 0
+    if (wifiBtProbeActive()) {
+        if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
+            LOG_INFO("WiFi probe boot: testing for internet for up to %u s", (unsigned)WIFI_BT_PROBE_WINDOW_SECS);
+            new concurrency::Periodic("WifiProbe", wifiBtProbeCheck);
+        } else {
+            wifiBtProbeMagic = 0; // Wi-Fi was turned off since: nothing to test
+        }
+    }
+#endif
 #endif
     if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
 
