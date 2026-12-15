@@ -109,7 +109,7 @@ jobs:
       - name: Run suites and mutation checks
         shell: bash
         run: |
-          set -uo pipefail
+          set +e -uo pipefail   # the runner's verdicts use non-zero exit codes; this script grades them itself
           fail=0
           cases() { # every test case result in the JUnit files, as name:PASS or name:FAIL
             python3 - <<'PY'
@@ -125,7 +125,7 @@ jobs:
           }
           run() { # $1 env, $2 label
             rm -rf .pio/test-attribution
-            ./bin/run-tests.sh -e "$1" -f test_nexthop_routing >"run-$2.log" 2>&1
+            ./bin/run-tests.sh -e "$1" -f test_nexthop_routing >"run-$2.log" 2>&1 || true
             echo "[$2] $(grep '^RESULT:' "run-$2.log" | tail -1)" | tee -a summary.txt
             { cases; grep -hoE 'test_[A-Za-z0-9_]+:(PASS|FAIL)' "run-$2.log" .pio/runtests/last.log 2>/dev/null; } | sort -u >"cases-$2.txt"
           }
