@@ -83,6 +83,7 @@ struct RouteHealth {
 // Extends traffic to and from favorited nodes past the 7-hop protocol limit: when such a packet
 // arrives here with HOP_REFRESH_AT_OR_BELOW hops left or fewer, this node sends it on (once) with
 // fresh hops. Build with -DHOP_REFRESH=1 and favorite only your own (family) nodes on this device.
+// With MQTT_FAMILY_ONLY_RELAY, packets marked via_mqtt are refreshed only on the family channel (below).
 #ifndef HOP_REFRESH
 #define HOP_REFRESH 0
 #endif
@@ -98,6 +99,27 @@ struct RouteHealth {
 #ifndef HOP_REFRESH_AT_OR_BELOW
 #define HOP_REFRESH_AT_OR_BELOW 0
 #endif
+
+// ---- MQTT_FAMILY_ONLY_RELAY (custom build option, off by default) ----
+// A packet this node downloaded from MQTT itself goes on air only if it is on the family channel
+// (isFamilyChannelIndex) and the node is built with MQTT_FAMILY_DOWNLINK_TO_RF=1 (the home base). Packets heard
+// over LoRa are relayed as usual, but one marked via_mqtt gets a hop refresh only on the family channel.
+#ifndef MQTT_FAMILY_ONLY_RELAY
+#define MQTT_FAMILY_ONLY_RELAY 0
+#endif
+#ifndef MQTT_FAMILY_DOWNLINK_TO_RF
+#define MQTT_FAMILY_DOWNLINK_TO_RF 0
+#endif
+// May the packet go on air at all (relay)?
+constexpr bool mqttRelayDecision(bool downloadedHere, bool familyChannel, bool downlinkToRf)
+{
+    return !downloadedHere || (familyChannel && downlinkToRf);
+}
+// May hop refresh top it up?
+constexpr bool mqttRefreshDecision(bool viaMqtt, bool downloadedHere, bool familyChannel, bool downlinkToRf)
+{
+    return mqttRelayDecision(downloadedHere, familyChannel, downlinkToRf) && (!viaMqtt || familyChannel);
+}
 
 class NextHopRouter : public FloodingRouter
 {

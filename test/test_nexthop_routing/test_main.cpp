@@ -5,6 +5,8 @@
 //   M4 - FloodingRouter::perhapsCancelDupe CLIENT_BASE fill-in for favorited direct neighbors
 // Also: perhapsRebroadcast() caches a relay's portnum in RepeatScalingModule only once the radio queue
 // takes the copy, so a declined relay cannot evict the cache entry of a packet still queued.
+// Custom family build (env native-hop-refresh, Group 7): MQTT_FAMILY_ONLY_RELAY limits which packets that came
+// through MQTT go on air or get a hop refresh.
 //
 // Time handling: the route-health helpers take `now` as a parameter so the 30-minute TTL logic is
 // pure and testable without a clock mock. getNextHop()/sinceLastSeen() use the real native clock;
@@ -158,6 +160,15 @@ class NextHopRouterTestShim : public NextHopRouter
         for (auto &h : routeHealth)
             h = RouteHealth{};
     }
+
+#if HOP_REFRESH
+    // The suite reuses one router, so clear the hop-refresh spacing and hourly cap between cases.
+    void resetHopRefreshForTest()
+    {
+        hopRefreshHasSent = false;
+        hopRefreshCountInWindow = 0;
+    }
+#endif
 };
 
 // Mirrors RadioLibInterface::send()'s NODENUM_BROADCAST_NO_LORA branch, which
@@ -1478,6 +1489,184 @@ void test_client_base_favorite_ignores_non_lora_dupes(void)
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
 }
 
+#if HOP_REFRESH && MQTT_FAMILY_ONLY_RELAY
+// ===========================================================================
+// Group 7 - family build: which MQTT traffic goes on air (-DHOP_REFRESH=1 -DMQTT_FAMILY_ONLY_RELAY=1)
+//
+// Under test: mqttRelayDecision() and mqttRefreshDecision() in src/mesh/NextHopRouter.h, and their use in
+// NextHopRouter::perhapsRebroadcast(), relayOpaquePacket() and perhapsRefreshHops().
+// Why: the owner's rules for his four family radios. (1) A packet a radio downloaded from MQTT itself goes on
+// air only if it is on the channel named "Family" and the radio is the home base (MQTT_FAMILY_DOWNLINK_TO_RF).
+// (2) Packets heard over LoRa are relayed as stock does, even when another gateway marked them via_mqtt.
+// (3) Hop refresh tops up a packet marked via_mqtt only on the Family channel.
+// Regressions guarded: public internet traffic downloaded by a family radio flooded over RF; local mesh traffic
+// that another gateway marked via_mqtt no longer relayed; non-Family internet traffic topped up to 6 hops; a
+// mobile radio re-sending Family messages it downloaded in another city.
+// Each wiring case resets the refresh spacing first, so a refresh by the case before cannot hide a broken gate.
+// This env builds with MQTT_FAMILY_DOWNLINK_TO_RF=0 (a mobile radio); the decision tables cover the home base.
+// ===========================================================================
+
+static constexpr NodeNum kFamilyNode = 0x000044EE;
+
+static MockRadioInterface *setUpFamilyRelay()
+{
+    MockRadioInterface *mockIface = installMockIface();
+    shim->resetHopRefreshForTest();
+    mockNodeDB->addNode(kFamilyNode, 1, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    return mockIface;
+}
+
+// Channel 1 of the suite's channels is "private"; this renames it so the same packet sits on the family channel.
+static void nameChannelOneFamily()
+{
+    strncpy(channelFile.channels[1].settings.name, "Family", sizeof(channelFile.channels[1].settings.name));
+    channels.onConfigChanged();
+}
+
+// A decoded text broadcast from the favorited family node on local channel 1.
+static meshtastic_MeshPacket makeChannelOnePacket(bool viaMqtt, meshtastic_MeshPacket_TransportMechanism transport,
+                                                  uint8_t hopLimit)
+{
+    meshtastic_MeshPacket p = makeBehaviorPacket(meshtastic_PortNum_TEXT_MESSAGE_APP, kFamilyNode, NODENUM_BROADCAST, 1);
+    p.hop_start = HOP_MAX;
+    p.hop_limit = hopLimit;
+    p.via_mqtt = viaMqtt;
+    p.transport_mechanism = transport;
+    return p;
+}
+
+// A packet this node cannot decrypt, from the favorited family node.
+static meshtastic_MeshPacket makeOpaquePacket(bool viaMqtt, meshtastic_MeshPacket_TransportMechanism transport,
+                                              uint8_t hopLimit, PacketId id)
+{
+    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    p.from = kFamilyNode;
+    p.id = id;
+    p.hop_start = HOP_MAX;
+    p.hop_limit = hopLimit;
+    p.via_mqtt = viaMqtt;
+    p.transport_mechanism = transport;
+    return p;
+}
+
+static constexpr auto kLora = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+static constexpr auto kMqtt = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+
+void test_mqttRelayDecision_table(void)
+{
+    struct Row {
+        bool downloadedHere, family, downlinkToRf, expected;
+    };
+    const Row rows[] = {
+        {false, false, false, true}, // heard over LoRa: relayed as stock, whatever the channel
+        {false, false, true, true},  {false, true, false, true}, {false, true, true, true},
+        {true, false, false, false}, // downloaded, not Family: never on air
+        {true, false, true, false},  // ... not even on the home base
+        {true, true, false, false},  // downloaded Family on a mobile radio: not on air
+        {true, true, true, true},    // downloaded Family on the home base: on air
+    };
+    for (const Row &r : rows) {
+        TEST_MSG_FMT("downloaded=%d family=%d toRf=%d", r.downloadedHere, r.family, r.downlinkToRf);
+        TEST_ASSERT_EQUAL(r.expected, mqttRelayDecision(r.downloadedHere, r.family, r.downlinkToRf));
+    }
+}
+
+void test_mqttRefreshDecision_table(void)
+{
+    struct Row {
+        bool viaMqtt, downloadedHere, family, downlinkToRf, expected;
+    };
+    const Row rows[] = {
+        {false, false, false, false, true}, // never touched MQTT: refresh as before
+        {false, false, true, false, true},  {true, false, false, true, false}, // heard, internet, not Family: no top-up
+        {true, false, false, false, false}, {true, false, true, false, true},  // heard, internet, Family: top up
+        {true, false, true, true, true},    {true, true, false, true, false},  // downloaded, not Family: no
+        {true, true, true, false, false},                                     // downloaded Family, mobile radio: no
+        {true, true, true, true, true},                                       // downloaded Family, home base: yes
+    };
+    for (const Row &r : rows) {
+        TEST_MSG_FMT("via=%d downloaded=%d family=%d toRf=%d", r.viaMqtt, r.downloadedHere, r.family, r.downlinkToRf);
+        TEST_ASSERT_EQUAL(r.expected, mqttRefreshDecision(r.viaMqtt, r.downloadedHere, r.family, r.downlinkToRf));
+    }
+}
+
+// Control: a family packet heard over LoRa that never touched MQTT, out of hops, is refreshed to HOP_MAX - 1.
+void test_hopRefresh_rfPacketFromFavorite_isRefreshed(void)
+{
+    MockRadioInterface *mockIface = setUpFamilyRelay();
+    meshtastic_MeshPacket p = makeOpaquePacket(/*viaMqtt=*/false, kLora, 0, 0x7E000001);
+
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_EQUAL(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8(HOP_MAX - 1, mockIface->lastHopLimit);
+}
+
+// Rule 2 and 3: heard over LoRa with the internet marker, not Family: relayed with one hop off, never topped up.
+void test_mqttRelay_nonFamilyHeardOverRadio_isRelayedNotToppedUp(void)
+{
+    MockRadioInterface *mockIface = setUpFamilyRelay();
+    meshtastic_MeshPacket p = makeChannelOnePacket(/*viaMqtt=*/true, kLora, 3);
+
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_EQUAL(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(2, mockIface->lastHopLimit, "normal relay, not a refresh to 6");
+}
+
+// Rule 1: the same packet downloaded by this node never goes on air.
+void test_mqttRelay_nonFamilyDownloaded_isNotRelayed(void)
+{
+    MockRadioInterface *mockIface = setUpFamilyRelay();
+    meshtastic_MeshPacket p = makeChannelOnePacket(/*viaMqtt=*/true, kMqtt, 3);
+
+    TEST_ASSERT_FALSE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_EQUAL(0, mockIface->sendCount);
+}
+
+// Rule 1 and 2 on the opaque path: a downloaded packet this node cannot read stays off the air; the same packet
+// heard over LoRa is relayed with one hop off.
+void test_mqttRelay_opaquePackets_downloadedBlockedHeardRelayed(void)
+{
+    MockRadioInterface *mockIface = setUpFamilyRelay();
+    meshtastic_MeshPacket downloaded = makeOpaquePacket(/*viaMqtt=*/true, kMqtt, 3, 0x7E000002);
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&downloaded));
+    TEST_ASSERT_EQUAL(0, mockIface->sendCount);
+
+    meshtastic_MeshPacket heard = makeOpaquePacket(/*viaMqtt=*/true, kLora, 3, 0x7E000003);
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&heard));
+    TEST_ASSERT_EQUAL(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8(2, mockIface->lastHopLimit);
+}
+
+// Rule 3: a Family packet heard over LoRa with the internet marker is topped up.
+void test_mqttRelay_familyHeardOverRadio_isToppedUp(void)
+{
+    MockRadioInterface *mockIface = setUpFamilyRelay();
+    nameChannelOneFamily();
+    meshtastic_MeshPacket p = makeChannelOnePacket(/*viaMqtt=*/true, kLora, 2);
+
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_EQUAL(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8(HOP_MAX - 1, mockIface->lastHopLimit);
+}
+
+// Rule 1: a Family packet this node downloaded goes on air, topped up, only on the home base build.
+void test_mqttRelay_familyDownloaded_followsHomeBaseSwitch(void)
+{
+    MockRadioInterface *mockIface = setUpFamilyRelay();
+    nameChannelOneFamily();
+    meshtastic_MeshPacket p = makeChannelOnePacket(/*viaMqtt=*/true, kMqtt, 0);
+
+#if MQTT_FAMILY_DOWNLINK_TO_RF
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_EQUAL(1, mockIface->sendCount);
+    TEST_ASSERT_EQUAL_UINT8(HOP_MAX - 1, mockIface->lastHopLimit);
+#else
+    TEST_ASSERT_FALSE(shim->perhapsRebroadcast(&p));
+    TEST_ASSERT_EQUAL(0, mockIface->sendCount);
+#endif
+}
+#endif
+
 // ===========================================================================
 
 void setup()
@@ -1596,6 +1785,18 @@ void setup()
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
+
+#if HOP_REFRESH && MQTT_FAMILY_ONLY_RELAY
+    printf("\n=== Family build: MQTT traffic on air ===\n");
+    RUN_TEST(test_mqttRelayDecision_table);
+    RUN_TEST(test_mqttRefreshDecision_table);
+    RUN_TEST(test_hopRefresh_rfPacketFromFavorite_isRefreshed);
+    RUN_TEST(test_mqttRelay_nonFamilyHeardOverRadio_isRelayedNotToppedUp);
+    RUN_TEST(test_mqttRelay_nonFamilyDownloaded_isNotRelayed);
+    RUN_TEST(test_mqttRelay_opaquePackets_downloadedBlockedHeardRelayed);
+    RUN_TEST(test_mqttRelay_familyHeardOverRadio_isToppedUp);
+    RUN_TEST(test_mqttRelay_familyDownloaded_followsHomeBaseSwitch);
+#endif
 
     int result = UNITY_END();
     airTimeFixture.reset();

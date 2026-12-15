@@ -632,3 +632,15 @@ bool isMutedForPacket(const meshtastic_MeshPacket &mp)
     const meshtastic_Channel &ch = channels.getByIndex(mp.channel ? mp.channel : channels.getPrimaryIndex());
     return ch.settings.has_module_settings && ch.settings.module_settings.is_muted;
 }
+
+#ifndef FAMILY_CHANNEL_NAME
+#define FAMILY_CHANNEL_NAME "Family"
+#endif
+
+bool isFamilyChannelIndex(ChannelIndex chIndex)
+{
+    if (chIndex >= channels.getNumChannels())
+        return false;
+    const meshtastic_Channel &ch = channels.getByIndex(chIndex);
+    return ch.role != meshtastic_Channel_Role_DISABLED && strcasecmp(ch.settings.name, FAMILY_CHANNEL_NAME) == 0;
+}

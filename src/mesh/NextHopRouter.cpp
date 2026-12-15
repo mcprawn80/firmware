@@ -1,4 +1,5 @@
 #include "NextHopRouter.h"
+#include "Channels.h"
 #include "Default.h"
 #include "MeshTypes.h"
 #include "Throttle.h"
@@ -27,8 +28,48 @@ static void capEventRelayHops(meshtastic_MeshPacket *packet)
 
 NextHopRouter::NextHopRouter() {}
 
+// MQTT_FAMILY_ONLY_RELAY: may this packet go on air, and may hop refresh top it up?
+#if MQTT_FAMILY_ONLY_RELAY
+static bool mqttFamily(const meshtastic_MeshPacket *p, bool opaque)
+{
+    return !opaque && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag && isFamilyChannelIndex(p->channel);
+}
+static bool mqttDownloadedHere(const meshtastic_MeshPacket *p)
+{
+    return p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+}
+#endif
+
+static bool mqttRelayAllowed(const meshtastic_MeshPacket *p, bool opaque)
+{
+#if MQTT_FAMILY_ONLY_RELAY
+    return mqttRelayDecision(mqttDownloadedHere(p), mqttFamily(p, opaque), MQTT_FAMILY_DOWNLINK_TO_RF);
+#else
+    (void)p;
+    (void)opaque;
+    return true;
+#endif
+}
+
+#if HOP_REFRESH
+static bool mqttRefreshAllowed(const meshtastic_MeshPacket *p, bool opaque)
+{
+#if MQTT_FAMILY_ONLY_RELAY
+    return mqttRefreshDecision(p->via_mqtt, mqttDownloadedHere(p), mqttFamily(p, opaque), MQTT_FAMILY_DOWNLINK_TO_RF);
+#else
+    (void)p;
+    (void)opaque;
+    return true;
+#endif
+}
+#endif
+
 bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
 {
+    if (!mqttRelayAllowed(p, true)) {
+        LOG_DEBUG("No relay of downloaded MQTT packet 0x%08x id 0x%08x", getFrom(p), p->id);
+        return false;
+    }
 #if HOP_REFRESH
     if (p->hop_limit <= HOP_REFRESH_AT_OR_BELOW && perhapsRefreshHops(p, true))
         return true;
@@ -258,8 +299,8 @@ static bool hopRefreshIsFavorite(NodeNum n)
 
 bool NextHopRouter::perhapsRefreshHops(const meshtastic_MeshPacket *p, bool opaque)
 {
-    if (!iface || p->hop_limit > HOP_REFRESH_AT_OR_BELOW || p->id == 0 || isFromUs(p) || isToUs(p) ||
-        !isRebroadcaster() || p->to == NODENUM_BROADCAST_NO_LORA)
+    if (!iface || !mqttRefreshAllowed(p, opaque) || p->hop_limit > HOP_REFRESH_AT_OR_BELOW || p->id == 0 || isFromUs(p) ||
+        isToUs(p) || !isRebroadcaster() || p->to == NODENUM_BROADCAST_NO_LORA)
         return false;
 
     // A packet that still has hops and is routed to a specific next hop belongs to that node, as in the
@@ -353,6 +394,11 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
 
     if (p->to == NODENUM_BROADCAST_NO_LORA)
         return false;
+
+    if (!mqttRelayAllowed(p, false)) {
+        LOG_DEBUG("No relay of downloaded MQTT packet 0x%08x id 0x%08x", getFrom(p), p->id);
+        return false;
+    }
 
 #if HOP_REFRESH
     if (p->hop_limit <= HOP_REFRESH_AT_OR_BELOW && !exhaustHops && perhapsRefreshHops(p, false))

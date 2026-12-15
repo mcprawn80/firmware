@@ -22,20 +22,21 @@ jobs:
             platform: esp32s3
             flags: >-
               -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
-              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0 -DMQTT_FAMILY_ONLY_RELAY=1
               -DWIFI_BT_FIRST=1 -DWIFI_BT_FIRST_LOST_SECS=300 -DWIFI_BT_FIRST_CHECK_MINUTES=15 -DWIFI_BT_FIRST_NET_SECS=120
               -DL76K_FLIGHT_MODE=1 -DMQTT_SPLIT_BY_DOWNLINK=1
           - env: station-g3
             platform: esp32s3
             flags: >-
               -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
-              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0 -DMQTT_FAMILY_ONLY_RELAY=1
               -DWIFI_BT_FALLBACK_SECS=600 -DWIFI_BT_FALLBACK_ON_INTERNET=1 -DWIFI_BT_PROBE_MINUTES=15 -DWIFI_BT_PROBE_WINDOW_SECS=180 -DWIFI_BT_FALLBACK_PROXY=1
+              -DMQTT_FAMILY_DOWNLINK_TO_RF=1
           - env: rak_wismesh_pocket
             platform: nrf52840
             flags: >-
               -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
-              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+              -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0 -DMQTT_FAMILY_ONLY_RELAY=1
               -DMQTT_SPLIT_BY_DOWNLINK=1
     steps:
       - uses: actions/checkout@v7
@@ -87,3 +88,97 @@ jobs:
             release/device-*.sh
             release/device-*.bat
           if-no-files-found: error
+
+  # Native suites with the family-build flags (mobile radio and home base), then each rule is broken on purpose
+  # to show the tests catch it, and the tree is restored.
+  tests:
+    name: Family build tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup native test build
+        uses: ./.github/actions/setup-native-test
+
+      - name: Disable BUILD_EPOCH
+        run: sed -i 's/-DBUILD_EPOCH=$UNIX_TIME/#-DBUILD_EPOCH=$UNIX_TIME/' platformio.ini
+
+      - name: Run suites and mutation checks
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          cases() { # every test case result in the JUnit files, as name:PASS or name:FAIL
+            python3 - <<'PY'
+          import glob, re, xml.etree.ElementTree as ET
+          for f in glob.glob('.pio/test-attribution/*.xml'):
+              for tc in ET.parse(f).iter('testcase'):
+                  m = re.search(r'(test_[A-Za-z0-9_]+)', tc.get('name', ''))
+                  if not m:
+                      continue
+                  bad = tc.find('failure') is not None or tc.find('error') is not None
+                  print(f"{m.group(1)}:{'FAIL' if bad else 'PASS'}")
+          PY
+          }
+          run() { # $1 env, $2 label
+            rm -rf .pio/test-attribution
+            ./bin/run-tests.sh -e "$1" -f test_nexthop_routing >"run-$2.log" 2>&1
+            echo "[$2] $(grep '^RESULT:' "run-$2.log" | tail -1)" | tee -a summary.txt
+            { cases; grep -hoE 'test_[A-Za-z0-9_]+:(PASS|FAIL)' "run-$2.log" .pio/runtests/last.log 2>/dev/null; } | sort -u >"cases-$2.txt"
+          }
+          expect() { # $1 label, $2 regex, $3 what
+            if grep -qE "$2" "cases-$1.txt" "run-$1.log" 2>/dev/null; then echo "  ok: $3" | tee -a summary.txt
+            else echo "  MISSING: $3" | tee -a summary.txt; fail=1; fi
+          }
+          NEW="test_mqttRelayDecision_table test_mqttRefreshDecision_table test_hopRefresh_rfPacketFromFavorite_isRefreshed test_mqttRelay_nonFamilyHeardOverRadio_isRelayedNotToppedUp test_mqttRelay_nonFamilyDownloaded_isNotRelayed test_mqttRelay_opaquePackets_downloadedBlockedHeardRelayed test_mqttRelay_familyHeardOverRadio_isToppedUp test_mqttRelay_familyDownloaded_followsHomeBaseSwitch"
+          H=src/mesh/NextHopRouter.h; C=src/mesh/NextHopRouter.cpp
+
+          # 1. Correct code, mobile radio and home base: the whole suite passes and every new case ran.
+          for env in native-hop-refresh native-hop-refresh-g3; do
+            run $env green-$env
+            expect green-$env '^RESULT: FILTERED' "$env: test_nexthop_routing passes"
+            for t in $NEW; do expect green-$env "^$t:PASS" "$env: $t passed"; done
+          done
+
+          mutate() { # $1 label, $2 file, $3 sed program, $4.. tests expected to fail
+            local label=$1 file=$2 prog=$3; shift 3
+            sed -i "$prog" "$file"
+            if git diff --quiet -- "$file"; then echo "  MISSING: mutation $label did not apply" | tee -a summary.txt; fail=1; return; fi
+            git diff -U0 -- "$file" | grep '^[-+] ' | tee -a summary.txt
+            run native-hop-refresh "$label"
+            expect "$label" '^RESULT: RED' "mutation $label turns the suite red"
+            for t in "$@"; do expect "$label" "^$t:FAIL" "mutation $label fails $t"; done
+            git checkout -- "$file"
+          }
+          # A: the relay rule blocks traffic heard over LoRa
+          mutate A $H 's/    return !downloadedHere || (familyChannel \&\& downlinkToRf);/    return familyChannel \&\& downlinkToRf;/' \
+            test_mqttRelayDecision_table test_mqttRelay_nonFamilyHeardOverRadio_isRelayedNotToppedUp test_mqttRelay_opaquePackets_downloadedBlockedHeardRelayed
+          # B: the relay rule lets downloads through
+          mutate B $H 's/    return !downloadedHere || (familyChannel \&\& downlinkToRf);/    return true;/' \
+            test_mqttRelayDecision_table test_mqttRelay_nonFamilyDownloaded_isNotRelayed test_mqttRelay_opaquePackets_downloadedBlockedHeardRelayed test_mqttRelay_familyDownloaded_followsHomeBaseSwitch
+          # C: the top-up rule ignores the channel
+          mutate C $H 's/ \&\& (!viaMqtt || familyChannel);/;/' \
+            test_mqttRefreshDecision_table test_mqttRelay_nonFamilyHeardOverRadio_isRelayedNotToppedUp
+          # D: perhapsRebroadcast skips the relay rule
+          mutate D $C '/if (!mqttRelayAllowed(p, false)) {/,/^    }/d' test_mqttRelay_nonFamilyDownloaded_isNotRelayed
+          # E: relayOpaquePacket skips the relay rule
+          mutate E $C '/if (!mqttRelayAllowed(p, true)) {/,/^    }/d' test_mqttRelay_opaquePackets_downloadedBlockedHeardRelayed
+          # F: perhapsRefreshHops skips the top-up rule
+          mutate F $C 's/!mqttRefreshAllowed(p, opaque) || //' test_mqttRelay_nonFamilyHeardOverRadio_isRelayedNotToppedUp
+
+          if git diff --quiet -- src; then echo "  ok: src restored" | tee -a summary.txt; else echo "  src NOT restored" | tee -a summary.txt; fail=1; fi
+          cat summary.txt >>"$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+      - name: Keep logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: family-test-logs
+          path: |
+            run-*.log
+            cases-*.txt
+            summary.txt

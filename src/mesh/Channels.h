@@ -174,6 +174,9 @@ static const uint8_t defaultpsk[] = {0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0
 /// otherwise the channel it arrived on.
 bool isMutedForPacket(const meshtastic_MeshPacket &mp);
 
+/// True if local channel `chIndex` is the family channel (named FAMILY_CHANNEL_NAME, default "Family", any case).
+bool isFamilyChannelIndex(ChannelIndex chIndex);
+
 /// True if a getKey()-resolved key offers no privacy: length 0 (off) or the public defaultpsk family. Pure; for tests.
 bool cryptoKeyIsPublic(const CryptoKey &key);
 
