@@ -50,6 +50,15 @@
 
 MQTT *mqtt;
 
+bool mqttUsesClientProxy()
+{
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FIRST) && WIFI_BT_FIRST
+    return moduleConfig.mqtt.proxy_to_client_enabled && !wifiBtFirstOnWifi();
+#else
+    return moduleConfig.mqtt.proxy_to_client_enabled;
+#endif
+}
+
 namespace
 {
 constexpr int reconnectMax = 5;
@@ -358,7 +367,7 @@ bool wantsLink()
 {
     const bool hasChannelorMapReport =
         moduleConfig.mqtt.enabled && (moduleConfig.mqtt.map_reporting_enabled || channels.anyMqttEnabled());
-    return hasChannelorMapReport && (moduleConfig.mqtt.proxy_to_client_enabled || isConnectedToNetwork());
+    return hasChannelorMapReport && (mqttUsesClientProxy() || isConnectedToNetwork());
 }
 } // namespace
 
@@ -463,11 +472,11 @@ MQTT::MQTT() : concurrency::OSThread("mqtt"), mqttQueue(MAX_MQTT_QUEUE)
         isMqttServerAddressPrivate = ip.fromString(host.c_str()) && isPrivateIpAddress(ip);
 
 #if HAS_NETWORKING
-        if (!moduleConfig.mqtt.proxy_to_client_enabled)
+        if (!mqttUsesClientProxy())
             pubSub.setCallback(mqttCallback);
 #endif
 
-        if (moduleConfig.mqtt.proxy_to_client_enabled) {
+        if (mqttUsesClientProxy()) {
             LOG_INFO("MQTT uses client proxy");
             enabled = true;
             runASAP = true;
@@ -493,7 +502,7 @@ bool MQTT::isConnectedDirectly()
 
 bool MQTT::publish(const char *topic, const char *payload, bool retained)
 {
-    if (moduleConfig.mqtt.proxy_to_client_enabled) {
+    if (mqttUsesClientProxy()) {
         meshtastic_MqttClientProxyMessage *msg = mqttClientProxyMessagePool.allocZeroed();
         if (!msg)
             return false;
@@ -516,7 +525,7 @@ bool MQTT::publish(const char *topic, const char *payload, bool retained)
 
 bool MQTT::publish(const char *topic, const uint8_t *payload, size_t length, bool retained)
 {
-    if (moduleConfig.mqtt.proxy_to_client_enabled) {
+    if (mqttUsesClientProxy()) {
         meshtastic_MqttClientProxyMessage *msg = mqttClientProxyMessagePool.allocZeroed();
         if (!msg)
             return false;
@@ -543,7 +552,7 @@ void MQTT::reconnect()
 {
     isConnected = false;
     if (wantsLink()) {
-        if (moduleConfig.mqtt.proxy_to_client_enabled) {
+        if (mqttUsesClientProxy()) {
             LOG_INFO("MQTT connect via client proxy instead");
             enabled = true;
             runASAP = true;
@@ -631,7 +640,7 @@ int32_t MQTT::runOnce()
     perhapsReportToMap();
 
     // If connected poll rapidly, otherwise only occasionally check for a wifi connection change and ability to contact server
-    if (moduleConfig.mqtt.proxy_to_client_enabled) {
+    if (mqttUsesClientProxy()) {
         publishQueuedMessages();
         return 200;
     }
@@ -748,7 +757,7 @@ void MQTT::publishQueuedMessages()
     if (mqttQueue.isEmpty())
         return;
 
-    if (!moduleConfig.mqtt.proxy_to_client_enabled && !isConnected)
+    if (!mqttUsesClientProxy() && !isConnected)
         return;
 
     LOG_DEBUG("Publish enqueued MQTT message");
@@ -830,7 +839,7 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
         reinitTopics(); // root changed before runOnce() noticed
     std::string topic = cryptTopic + channelId + "/" + nodeId;
 
-    if (moduleConfig.mqtt.proxy_to_client_enabled || this->isConnectedDirectly()) {
+    if (mqttUsesClientProxy() || this->isConnectedDirectly()) {
         LOG_DEBUG("MQTT Publish %s, %u bytes", topic.c_str(), numBytes);
         publish(topic.c_str(), bytes, numBytes, false);
     } else {
@@ -860,7 +869,7 @@ void MQTT::perhapsReportToMap()
     }
 #endif
     if (!moduleConfig.mqtt.map_reporting_enabled || !moduleConfig.mqtt.map_report_settings.should_report_location ||
-        !(moduleConfig.mqtt.proxy_to_client_enabled || isConnectedDirectly()))
+        !(mqttUsesClientProxy() || isConnectedDirectly()))
         return;
 
     // Coerce the map position precision to be within the valid range

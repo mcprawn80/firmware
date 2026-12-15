@@ -572,7 +572,7 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
                 LOG_WARN("Ignore MqttClientProxy msg during config handshake");
                 break;
             }
-            if (mqtt && moduleConfig.mqtt.proxy_to_client_enabled && moduleConfig.mqtt.enabled &&
+            if (mqtt && mqttUsesClientProxy() && moduleConfig.mqtt.enabled &&
                 (channels.anyMqttEnabled() || moduleConfig.mqtt.map_reporting_enabled)) {
                 mqtt->onClientProxyReceive(toRadioScratch.mqttClientProxyMessage);
             } else {

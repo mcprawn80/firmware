@@ -23,6 +23,11 @@ void deinitWifi();
 
 bool isWifiAvailable();
 
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FIRST) && WIFI_BT_FIRST
+/// Custom build: true on a boot where Wi-Fi replaced Bluetooth (the radio's own MQTT link replaces the phone proxy).
+bool wifiBtFirstOnWifi();
+#endif
+
 uint8_t getWifiDisconnectReason();
 
 #if defined(USE_WS5500) || defined(USE_CH390D)

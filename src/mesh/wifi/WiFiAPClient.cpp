@@ -260,6 +260,196 @@ meshtastic::Syslog syslog(syslogClient);
 
 Periodic *wifiReconnect;
 
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FIRST) && WIFI_BT_FIRST
+// ---- Custom build: Bluetooth first, Wi-Fi fallback (not part of upstream Meshtastic) ----
+// Boots on Bluetooth. After WIFI_BT_FIRST_LOST_SECS without a phone it reboots onto Wi-Fi, joins the strongest
+// stored network that gives internet, and after WIFI_BT_FIRST_CHECK_MINUTES reboots onto Bluetooth to look for the phone.
+#if defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
+#error "WIFI_BT_FIRST and WIFI_BT_FALLBACK_SECS are alternatives: build with one of them"
+#endif
+#include "FSCommon.h"
+#include "SPILock.h"
+#include "Throttle.h"
+#include "esp_attr.h"
+#include "esp_system.h"
+#include "mesh/Channels.h"
+#include "mesh/wifi/WifiBtFirst.h"
+#if !MESHTASTIC_EXCLUDE_MQTT
+#include "mqtt/MQTT.h"
+#endif
+#ifndef WIFI_BT_FIRST_LOST_SECS
+#define WIFI_BT_FIRST_LOST_SECS 300
+#endif
+#ifndef WIFI_BT_FIRST_CHECK_MINUTES
+#define WIFI_BT_FIRST_CHECK_MINUTES 15
+#endif
+#ifndef WIFI_BT_FIRST_NET_SECS
+#define WIFI_BT_FIRST_NET_SECS 120
+#endif
+#define WIFI_BT_FIRST_LIST_FILE "/prefs/wifi_networks.txt"
+
+// Kept across esp_restart(), not across a power cycle (RTC memory powers up random; the magic guards it).
+static RTC_NOINIT_ATTR uint32_t wifiBtFirstMagic;
+static constexpr uint32_t WIFI_BT_FIRST_MAGIC = 0x3F1B0A7Du;
+static wifibtfirst::Net wifiNets[wifibtfirst::MAX_NETS];
+static int wifiNetCount = -1; // not loaded yet
+static int wifiOrder[wifibtfirst::MAX_NETS];
+static wifibtfirst::BtWatch btWatch;
+static wifibtfirst::WifiPicker wifiPicker;
+static const wifibtfirst::Net *wifiActiveNet = nullptr;
+
+static bool wifiBtFirstWifiBoot()
+{
+    static int8_t wifiBoot = -1;
+    if (wifiBoot < 0) {
+        wifiBoot = (wifiBtFirstMagic == WIFI_BT_FIRST_MAGIC) ? 1 : 0;
+        wifiBtFirstMagic = 0; // one boot only: a crash or any other restart comes back on Bluetooth
+    }
+    return wifiBoot == 1;
+}
+
+// The list file's networks plus the one in the radio's config, loaded once per boot.
+static int wifiBtFirstLoadNets()
+{
+    if (wifiNetCount >= 0)
+        return wifiNetCount;
+    char buf[(sizeof(wifibtfirst::Net) + 4) * wifibtfirst::MAX_FILE_NETS];
+    size_t len = 0;
+    spiLock->lock();
+    File f = FSCom.open(WIFI_BT_FIRST_LIST_FILE, FILE_O_READ);
+    if (f) {
+        len = f.read((uint8_t *)buf, sizeof(buf));
+        f.close();
+    }
+    spiLock->unlock();
+    int n = wifibtfirst::parseNetList(buf, len, wifiNets, wifibtfirst::MAX_FILE_NETS);
+    wifibtfirst::Net cfg = {};
+    strncpy(cfg.ssid, config.network.wifi_ssid, sizeof(cfg.ssid) - 1);
+    strncpy(cfg.psk, config.network.wifi_psk, sizeof(cfg.psk) - 1);
+    n = wifibtfirst::addUnique(wifiNets, n, wifibtfirst::MAX_NETS, cfg);
+    wifiNetCount = n;
+    return n;
+}
+
+bool wifiBtFirstOnWifi()
+{
+    return config.network.wifi_enabled && wifiBtFirstWifiBoot() && wifiBtFirstLoadNets() > 0;
+}
+
+static const char *wifiSsidToUse()
+{
+    return wifiActiveNet ? wifiActiveNet->ssid : config.network.wifi_ssid;
+}
+
+static const char *wifiPskToUse()
+{
+    return wifiActiveNet ? wifiActiveNet->psk : config.network.wifi_psk;
+}
+
+// On a Wi-Fi boot the MQTT server connected counts as internet (the proxy is off then), else a TCP connection.
+static bool wifiBtFirstInternetConfirmed()
+{
+    if (!WiFi.isConnected())
+        return false;
+#if !MESHTASTIC_EXCLUDE_MQTT
+    if (moduleConfig.mqtt.enabled && (moduleConfig.mqtt.map_reporting_enabled || channels.anyMqttEnabled()))
+        return mqtt && mqtt->isConnectedDirectly();
+#endif
+    static uint32_t lastTryMs = 0;
+    static bool lastOk = false;
+    if (lastTryMs != 0 && Throttle::isWithinTimespanMs(lastTryMs, 15000))
+        return lastOk;
+    lastTryMs = Time::skipZero(Time::getMillis());
+    WiFiClient probe;
+    lastOk = probe.connect("meshtastic.org", 443, 3000);
+    probe.stop();
+    return lastOk;
+}
+
+static int32_t btWatchRun()
+{
+    const bool phone = nimbleBluetooth && nimbleBluetooth->isConnected();
+    if (!btWatch.update(Time::getMillis(), phone, (uint32_t)WIFI_BT_FIRST_LOST_SECS * 1000UL))
+        return 2000;
+    LOG_WARN("No phone on Bluetooth for %u s: rebooting onto WiFi", (unsigned)WIFI_BT_FIRST_LOST_SECS);
+    wifiBtFirstMagic = WIFI_BT_FIRST_MAGIC;
+    delay(100);
+    esp_restart();
+    return INT32_MAX;
+}
+
+static int32_t wifiPickRun()
+{
+    const bool wasOk = wifiPicker.confirmed();
+    switch (wifiPicker.update(Time::getMillis(), wifiBtFirstInternetConfirmed())) {
+    case wifibtfirst::WifiPicker::CONNECT:
+        LOG_WARN("WiFi: no internet on %s for %u s", wifiSsidToUse(), (unsigned)WIFI_BT_FIRST_NET_SECS);
+        wifiActiveNet = &wifiNets[wifiOrder[wifiPicker.current()]];
+        LOG_INFO("WiFi: trying %s", wifiActiveNet->ssid);
+        needReconnect = true;
+        if (wifiReconnect)
+            wifiReconnect->setIntervalFromNow(1000);
+        break;
+    case wifibtfirst::WifiPicker::CHECK_PHONE:
+        LOG_INFO("WiFi: %u min up, rebooting onto Bluetooth to look for the phone", (unsigned)WIFI_BT_FIRST_CHECK_MINUTES);
+        delay(100);
+        esp_restart();
+        return INT32_MAX;
+    default:
+        if (!wasOk && wifiPicker.confirmed())
+            LOG_INFO("WiFi: internet confirmed on %s", wifiSsidToUse());
+        break;
+    }
+    return 2000;
+}
+
+// From initWifi(): false on a Bluetooth boot (Wi-Fi skipped), true on a Wi-Fi boot once the first network is picked.
+static bool wifiBtFirstStartWifi()
+{
+    const int n = wifiBtFirstLoadNets();
+    if (n == 0) {
+        LOG_WARN("Bluetooth first: no WiFi networks stored, Bluetooth only");
+        return false;
+    }
+    if (!wifiBtFirstWifiBoot()) {
+        LOG_INFO("Bluetooth first: %d WiFi network(s) stored, WiFi after %u s without a phone", n,
+                 (unsigned)WIFI_BT_FIRST_LOST_SECS);
+        new concurrency::Periodic("BtWatch", btWatchRun);
+        return false;
+    }
+    WiFi.mode(WIFI_STA);
+    const int found = WiFi.scanNetworks(); // blocks a few seconds, before any connection starts
+    constexpr int MAX_SCAN = 32;
+    String names[MAX_SCAN];
+    const char *ssids[MAX_SCAN];
+    int32_t rssi[MAX_SCAN];
+    const int nScan = found > 0 ? (found < MAX_SCAN ? found : MAX_SCAN) : 0;
+    for (int i = 0; i < nScan; i++) {
+        names[i] = WiFi.SSID(i);
+        ssids[i] = names[i].c_str();
+        rssi[i] = WiFi.RSSI(i);
+    }
+    wifibtfirst::tryOrder(wifiNets, n, ssids, rssi, nScan, wifiOrder);
+    WiFi.scanDelete();
+    wifiActiveNet = &wifiNets[wifiOrder[0]];
+    wifiPicker.begin(Time::getMillis(), n, (uint32_t)WIFI_BT_FIRST_NET_SECS * 1000UL,
+                     (uint32_t)WIFI_BT_FIRST_CHECK_MINUTES * 60000UL);
+    LOG_INFO("WiFi boot: %d network(s) stored, %d access point(s) seen, trying %s first", n, nScan, wifiActiveNet->ssid);
+    new concurrency::Periodic("WifiPick", wifiPickRun);
+    return true;
+}
+#else
+static inline const char *wifiSsidToUse()
+{
+    return config.network.wifi_ssid;
+}
+
+static inline const char *wifiPskToUse()
+{
+    return config.network.wifi_psk;
+}
+#endif
+
 #if defined(USE_WS5500) || defined(USE_CH390D)
 static void onNetworkConnected();
 static uint32_t lastEthIP = 0;
@@ -442,8 +632,8 @@ static void onNetworkConnected()
 
 static int32_t reconnectWiFi()
 {
-    const char *wifiName = config.network.wifi_ssid;
-    const char *wifiPsw = config.network.wifi_psk;
+    const char *wifiName = wifiSsidToUse();
+    const char *wifiPsw = wifiPskToUse();
 
     if (config.network.wifi_enabled && needReconnect) {
 
@@ -527,6 +717,10 @@ static int32_t reconnectWiFi()
 
 bool isWifiAvailable()
 {
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FIRST) && WIFI_BT_FIRST
+    if (config.network.wifi_enabled)
+        return wifiBtFirstOnWifi(); // Bluetooth boot: Wi-Fi is skipped, so Bluetooth may start
+#endif
 #if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
     if (wifiBtFallbackActive())
         return false; // Bluetooth fallback boot: Wi-Fi is skipped, so Bluetooth may start
@@ -568,6 +762,10 @@ void deinitWifi()
 // Startup WiFi
 bool initWifi()
 {
+#if defined(ARCH_ESP32) && defined(WIFI_BT_FIRST) && WIFI_BT_FIRST
+    if (config.network.wifi_enabled && !wifiBtFirstStartWifi())
+        return false;
+#endif
 #if defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_SECS) && (WIFI_BT_FALLBACK_SECS > 0)
     if (config.network.wifi_enabled && wifiBtFallbackActive()) {
         LOG_WARN("Bluetooth fallback active: WiFi skipped this boot");
@@ -593,10 +791,10 @@ bool initWifi()
         new concurrency::Periodic("NetWatch", wifiBtInternetWatch);
 #endif
 #endif
-    if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
+    if (config.network.wifi_enabled && wifiSsidToUse()[0]) {
 
-        const char *wifiName = config.network.wifi_ssid;
-        const char *wifiPsw = config.network.wifi_psk;
+        const char *wifiName = wifiSsidToUse();
+        const char *wifiPsw = wifiPskToUse();
 
 #ifndef ARCH_RP2040
         WiFi.persistent(false); // Disable flash storage for WiFi credentials

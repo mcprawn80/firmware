@@ -147,3 +147,6 @@ class MQTT : private concurrency::OSThread
 void mqttInit();
 
 extern MQTT *mqtt;
+
+/// MQTT client proxy setting in effect this boot (a custom WIFI_BT_FIRST Wi-Fi boot uses the radio's own link).
+bool mqttUsesClientProxy();
