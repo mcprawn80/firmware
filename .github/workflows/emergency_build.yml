@@ -36,6 +36,7 @@ jobs:
             flags: >-
               -DHOP_REFRESH=1 -DHOP_REFRESH_AT_OR_BELOW=6 -DHOP_REFRESH_MAX_PER_HOUR=120
               -DHOP_REFRESH_MIN_INTERVAL_MS=1000 -DHAS_VARIABLE_HOPS=0
+              -DMQTT_SPLIT_BY_DOWNLINK=1
     steps:
       - uses: actions/checkout@v7
         with:
