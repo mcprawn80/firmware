@@ -919,6 +919,9 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
 #endif
             {
                 fromRadioScratch.moduleConfig.payload_variant.mqtt = moduleConfig.mqtt;
+#if !MESHTASTIC_EXCLUDE_MQTT
+                fromRadioScratch.moduleConfig.payload_variant.mqtt.proxy_to_client_enabled = mqttUsesClientProxy();
+#endif
             }
             break;
         case meshtastic_ModuleConfig_serial_tag:

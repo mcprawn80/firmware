@@ -97,6 +97,13 @@ static bool wifiBtFallbackActive()
     return wifiBtFallbackMagic == WIFI_BT_FALLBACK_MAGIC;
 }
 
+#if defined(WIFI_BT_FALLBACK_PROXY) && WIFI_BT_FALLBACK_PROXY
+bool wifiBtFallbackOnBluetooth()
+{
+    return config.network.wifi_enabled && wifiBtFallbackActive();
+}
+#endif
+
 #if (WIFI_BT_PROBE_MINUTES > 0) || WIFI_BT_FALLBACK_ON_INTERNET
 // Internet test: the MQTT server connected (when MQTT is in use), or else a TCP connection to a public host.
 static bool wifiBtInternetConfirmed()

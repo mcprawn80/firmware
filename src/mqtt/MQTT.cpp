@@ -54,9 +54,16 @@ bool mqttUsesClientProxy()
 {
 #if defined(ARCH_ESP32) && defined(WIFI_BT_FIRST) && WIFI_BT_FIRST
     return moduleConfig.mqtt.proxy_to_client_enabled && !wifiBtFirstOnWifi();
+#elif defined(ARCH_ESP32) && defined(WIFI_BT_FALLBACK_PROXY) && WIFI_BT_FALLBACK_PROXY
+    return moduleConfig.mqtt.proxy_to_client_enabled || wifiBtFallbackOnBluetooth();
 #else
     return moduleConfig.mqtt.proxy_to_client_enabled;
 #endif
+}
+
+bool mqttProxyOverridden()
+{
+    return mqttUsesClientProxy() != moduleConfig.mqtt.proxy_to_client_enabled;
 }
 
 namespace

@@ -1310,7 +1310,12 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
         {
             char prevPass[sizeof(moduleConfig.mqtt.password)];
             memcpy(prevPass, moduleConfig.mqtt.password, sizeof(prevPass));
+            // Custom builds can switch the proxy for one boot; the phone was shown that value, so keep the stored one.
+            const bool keepProxy = mqttProxyOverridden();
+            const bool storedProxy = moduleConfig.mqtt.proxy_to_client_enabled;
             moduleConfig.mqtt = c.payload_variant.mqtt;
+            if (keepProxy)
+                moduleConfig.mqtt.proxy_to_client_enabled = storedProxy;
             writeSecret(moduleConfig.mqtt.password, sizeof(moduleConfig.mqtt.password), prevPass);
         }
 #endif
@@ -1582,6 +1587,9 @@ void AdminModule::handleGetModuleConfig(const meshtastic_MeshPacket &req, const 
             configName = "MQTT";
             res.get_module_config_response.which_payload_variant = meshtastic_ModuleConfig_mqtt_tag;
             res.get_module_config_response.payload_variant.mqtt = moduleConfig.mqtt;
+#if !MESHTASTIC_EXCLUDE_MQTT
+            res.get_module_config_response.payload_variant.mqtt.proxy_to_client_enabled = mqttUsesClientProxy();
+#endif
             if (req.from != 0)
                 strncpy(res.get_module_config_response.payload_variant.mqtt.password, secretReserved,
                         sizeof(res.get_module_config_response.payload_variant.mqtt.password));

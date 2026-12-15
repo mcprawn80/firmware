@@ -150,3 +150,6 @@ extern MQTT *mqtt;
 
 /// MQTT client proxy setting in effect this boot (a custom WIFI_BT_FIRST Wi-Fi boot uses the radio's own link).
 bool mqttUsesClientProxy();
+/// True when this boot's proxy setting differs from the stored one: report the boot's value to the phone,
+/// and keep the stored value if the phone sends MQTT settings back.
+bool mqttProxyOverridden();
